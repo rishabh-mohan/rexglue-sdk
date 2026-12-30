@@ -134,7 +134,11 @@ std::unique_ptr<MappedMemory> MappedMemory::OpenForAndroidContentUri(const std::
       open_mode = "rw";
       break;
   }
-  int file_descriptor = rex::filesystem::OpenAndroidContentFileDescriptor(uri, open_mode);
+  // Android port: content:// URIs need JNI (ContentResolver); not supported in
+  // the headless adb executable.
+  (void)uri;
+  (void)open_mode;
+  int file_descriptor = -1;
   if (file_descriptor < 0) {
     return nullptr;
   }

@@ -33,6 +33,15 @@
 #include <rex/audio/audio_system.h>
 #include <rex/audio/sdl/sdl_audio_system.h>
 #include <rex/input/input_system.h>
+#if REXGLUE_HEADLESS
+#include <rex/audio/nop/nop_audio_system.h>
+#include <rex/input/device_assignment.h>
+#include <rex/input/nop/nop_input_driver.h>
+#ifdef __ANDROID__
+#include <rex/input/portal/emulated_toypad.h>
+REXCVAR_DECLARE(bool, toypad_emulation);
+#endif
+#endif
 #include <rex/kernel/init.h>
 #include <rex/string/numeric.h>
 #include <rex/system.h>
@@ -236,7 +245,13 @@ bool ReXApp::SetupEnvironment() {
   if (!user_data_cvar.empty()) {
     user_dir = user_data_cvar;
   } else {
+#if REXGLUE_HEADLESS
+    // adb shell has no usable HOME (it is "/"), so the XDG fallback in
+    // GetUserFolder would point at an unwritable /.local/share.
+    user_dir = exe_dir / "user_data";
+#else
     user_dir = rex::filesystem::GetUserFolder() / GetName();
+#endif
   }
 
   // Update data: cvar override, or empty (opt-in)
@@ -425,6 +440,63 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
 }
 
 bool ReXApp::SetupPresentation() {
+#if REXGLUE_HEADLESS
+  // Headless host (headless_main.cpp): no window, presenter, ImGui overlays or
+  // SDL subsystem of any kind. SDL's Android video/audio/gamepad code needs a
+  // JavaVM that an executable started from `adb shell` never gets, so audio
+  // and input use the nop backends.
+  config_.gpu_plugin = REXCVAR_GET(gpu_plugin);
+  config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::nop::NopAudioSystem);
+  config_.input_factory = [](bool) -> std::unique_ptr<rex::system::IInputSystem> {
+    auto input = std::make_unique<rex::input::InputSystem>(nullptr);
+    input->AddDriver(std::make_unique<rex::input::nop::NopInputDriver>(nullptr, 0));
+    input->SetDeviceAssignment(std::make_unique<rex::input::SlotAssignment>());
+#ifdef __ANDROID__
+    // Android headless: the emulated ToyPad (loopback TCP listener, port 9191)
+    // so the guest finds a portal and a PC-side sidecar can place tags through
+    // `adb forward`. The nop pad above takes scripted input the same way.
+    if (REXCVAR_GET(toypad_emulation)) {
+      REXLOG_INFO("Portal: using the emulated ToyPad (headless).");
+      input->SetPortal(std::make_unique<rex::input::EmulatedToypad>());
+    }
+#endif
+    return input;
+  };
+  config_.kernel_init = rex::kernel::InitializeKernel;
+
+  OnPreSetup(config_);
+
+#ifdef __ANDROID__
+  // Android headless: run guest GPU emulation without a presenter. The runtime
+  // then builds a no-presentation provider (Vulkan without VK_KHR_surface) in
+  // SetupGuestGpu, and guest swaps are dropped.
+  if (!config_.graphics && !config_.gpu_plugin.empty()) {
+    config_.graphics = rex::system::LoadGpuPlugin(config_.gpu_plugin, REXCVAR_GET(gpu_backend));
+    if (!config_.graphics) {
+      REXLOG_ERROR("Headless: failed to load GPU plugin '{}'. See log for details.",
+                   config_.gpu_plugin);
+      return false;
+    }
+    REXLOG_INFO("Headless: GPU plugin '{}' loaded (backend '{}'), no presenter",
+                config_.gpu_plugin, REXCVAR_GET(gpu_backend));
+  }
+#else
+  // Presentation needs a window; GPU emulation is not wired up headless yet.
+  if (config_.graphics || !config_.gpu_plugin.empty()) {
+    REXLOG_WARN("Headless: ignoring GPU plugin '{}'; running without GPU emulation",
+                config_.gpu_plugin);
+    config_.graphics.reset();
+    config_.gpu_plugin.clear();
+  }
+#endif
+  // Guest XAM dialogs need an ImGui drawer to ever close; with none they would
+  // hang the calling guest thread. The kernel's `headless` cvar auto-answers.
+  if (!rex::cvar::Query<bool>("headless") && !rex::cvar::SetFlagByName("headless", "true")) {
+    REXLOG_WARN("Headless: could not set the 'headless' cvar; guest dialogs may hang");
+  }
+  REXLOG_INFO("Startup: headless (no window, nop audio/input)");
+  return true;
+#else
   config_.gpu_plugin = REXCVAR_GET(gpu_plugin);
   config_.audio_factory = REX_AUDIO_BACKEND(rex::audio::sdl::SDLAudioSystem);
   config_.input_factory = REX_INPUT_BACKEND(rex::input::CreateDefaultInputSystem);
@@ -502,6 +574,7 @@ bool ReXApp::SetupPresentation() {
   }
 
   return true;
+#endif  // REXGLUE_HEADLESS
 }
 
 void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDrawer* drawer) {

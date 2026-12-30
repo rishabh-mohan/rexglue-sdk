@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <rex/atomic_ref.h>
 #include <cstring>
 #include <utility>
 
@@ -2403,11 +2404,11 @@ bool PhysicalHeap::ProtectKeepWatch(uint32_t address, uint32_t size, uint32_t pr
 // but MayHaveWriteWatches reads it without the lock, so the stores and that
 // lockless load go through atomic_ref. Plain loads under the lock stay as-is.
 static uint64_t LoadWatchBitsRelaxed(const uint64_t& bits) {
-  return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(bits)).load(std::memory_order_relaxed);
+  return rex::atomic_ref<uint64_t>(const_cast<uint64_t&>(bits)).load(std::memory_order_relaxed);
 }
 
 static void StoreWatchBitsRelaxed(uint64_t& bits, uint64_t value) {
-  std::atomic_ref<uint64_t>(bits).store(value, std::memory_order_relaxed);
+  rex::atomic_ref<uint64_t>(bits).store(value, std::memory_order_relaxed);
 }
 
 void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t length,

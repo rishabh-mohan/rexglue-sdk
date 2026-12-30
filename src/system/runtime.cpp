@@ -239,6 +239,13 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
   if (config.graphics) {
     graphics_system_ = std::move(config.graphics);
     bool with_presentation = (app_context_ != nullptr);
+#ifdef __ANDROID__
+    // Headless host (rex_app sets the `headless` cvar): no window, so no presenter;
+    // SetupGuestGpu builds a no-presentation provider instead.
+    if (rex::cvar::Query<bool>("headless")) {
+      with_presentation = false;
+    }
+#endif
     X_STATUS gpu_status = graphics_system_->Setup(function_dispatcher_.get(), kernel_state_.get(),
                                                   app_context_, with_presentation);
     if (XFAILED(gpu_status)) {

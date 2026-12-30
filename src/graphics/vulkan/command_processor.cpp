@@ -20,6 +20,10 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#ifdef __ANDROID__
+#include <chrono>
+#include <cstdio>
+#endif
 
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ShaderLang.h>
@@ -68,6 +72,33 @@ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
                     "Use VK_KHR_dynamic_rendering for Vulkan GPU emulation when supported by the "
                     "device (falls back to render passes otherwise)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_UINT32(vulkan_readback_buffer_align_kb, 1024, "GPU/Vulkan",
+                      "Size alignment in KiB for Vulkan resolve/memexport readback buffers of 4 MiB "
+                      "and larger (power of two, 64-65536). 0 = original 16 MiB alignment")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_UINT32(vulkan_readback_eviction_frames, 60, "GPU/Vulkan",
+                      "Free Vulkan readback buffers not used for this many frames (minimum 8)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+#ifdef __ANDROID__
+REXCVAR_DEFINE_UINT32(headless_shot_interval_s, 0, "GPU/Vulkan",
+                      "Headless (no presenter): dump the swap source as a half-size PNG to "
+                      "headless_shot_dir every N seconds (0 = off)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(headless_shot_dir, "/data/local/tmp/lego/logs/shots", "GPU/Vulkan",
+                      "Directory for headless swap-source PNG dumps")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+#endif
+
+#ifdef __ANDROID__
+REXCVAR_DEFINE_INT32(vk_gpu_timing_log_s, 0, "GPU/Vulkan",
+                     "Log GPU busy time (per-submission timestamp queries) and fence wait time "
+                     "against wall time every N seconds (0 = off)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+#endif
+
 
 namespace rex::graphics::vulkan {
 
@@ -1900,6 +1931,9 @@ void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
+#ifdef __ANDROID__
+  GpuTimingShutdown();
+#endif
 
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -2269,6 +2303,284 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_current_frame_ = UINT32_MAX;
 }
 
+#ifdef __ANDROID__
+// Defined in texture_cache.cpp: the image and host format of the last swap
+// source returned by RequestSwapTexture.
+VkImage HeadlessLastSwapImage(VkFormat* format_out);
+
+namespace {
+
+uint32_t HeadlessPngCrc(uint32_t crc, const uint8_t* data, size_t size) {
+  static uint32_t table[256];
+  static bool table_ready = false;
+  if (!table_ready) {
+    for (uint32_t n = 0; n < 256; ++n) {
+      uint32_t c = n;
+      for (int k = 0; k < 8; ++k) {
+        c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+      }
+      table[n] = c;
+    }
+    table_ready = true;
+  }
+  crc = ~crc;
+  for (size_t i = 0; i < size; ++i) {
+    crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+  }
+  return ~crc;
+}
+
+void HeadlessPngPutBE32(std::vector<uint8_t>& out, uint32_t v) {
+  out.push_back(uint8_t(v >> 24));
+  out.push_back(uint8_t(v >> 16));
+  out.push_back(uint8_t(v >> 8));
+  out.push_back(uint8_t(v));
+}
+
+void HeadlessPngChunk(std::vector<uint8_t>& out, const char* type, const std::vector<uint8_t>& data) {
+  HeadlessPngPutBE32(out, uint32_t(data.size()));
+  size_t type_offset = out.size();
+  out.insert(out.end(), type, type + 4);
+  out.insert(out.end(), data.begin(), data.end());
+  HeadlessPngPutBE32(out, HeadlessPngCrc(0, out.data() + type_offset, 4 + data.size()));
+}
+
+// Writes an 8-bit RGB PNG with stored (uncompressed) deflate blocks.
+bool HeadlessWritePng(const std::string& path, uint32_t width, uint32_t height,
+                      const std::vector<uint8_t>& rgb) {
+  std::vector<uint8_t> raw;
+  raw.reserve(size_t(height) * (1 + size_t(width) * 3));
+  for (uint32_t y = 0; y < height; ++y) {
+    raw.push_back(0);
+    const uint8_t* row = rgb.data() + size_t(y) * width * 3;
+    raw.insert(raw.end(), row, row + size_t(width) * 3);
+  }
+  std::vector<uint8_t> zlib;
+  zlib.reserve(raw.size() + raw.size() / 65535 * 5 + 16);
+  zlib.push_back(0x78);
+  zlib.push_back(0x01);
+  size_t pos = 0;
+  do {
+    size_t block = std::min<size_t>(65535, raw.size() - pos);
+    bool last = pos + block == raw.size();
+    zlib.push_back(last ? 1 : 0);
+    zlib.push_back(uint8_t(block));
+    zlib.push_back(uint8_t(block >> 8));
+    zlib.push_back(uint8_t(~block));
+    zlib.push_back(uint8_t(~block >> 8));
+    zlib.insert(zlib.end(), raw.begin() + pos, raw.begin() + pos + block);
+    pos += block;
+  } while (pos < raw.size());
+  uint32_t a = 1, b = 0;
+  for (uint8_t c : raw) {
+    a = (a + c) % 65521;
+    b = (b + a) % 65521;
+  }
+  HeadlessPngPutBE32(zlib, (b << 16) | a);
+
+  std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  std::vector<uint8_t> ihdr;
+  HeadlessPngPutBE32(ihdr, width);
+  HeadlessPngPutBE32(ihdr, height);
+  ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
+  HeadlessPngChunk(png, "IHDR", ihdr);
+  HeadlessPngChunk(png, "IDAT", zlib);
+  HeadlessPngChunk(png, "IEND", {});
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) {
+    return false;
+  }
+  bool ok = std::fwrite(png.data(), 1, png.size(), f) == png.size();
+  ok = (std::fclose(f) == 0) && ok;
+  return ok;
+}
+
+// Copies mip 0 / layer 0 of the swap source (in SHADER_READ_ONLY_OPTIMAL after
+// RequestSwapTexture) to a readback buffer and writes a half-size RGB PNG.
+// Must be called after the submission that produced the image was ended.
+void HeadlessDumpFrame(const ui::vulkan::VulkanDevice* vulkan_device, VkImage image,
+                       VkFormat format, uint32_t width, uint32_t height, bool rb_swap,
+                       uint64_t swap_index) {
+  static bool unsupported_logged = false;
+  bool is_rgba8 = format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB;
+  bool is_bgra8 = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+  bool is_a2b10 = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  bool is_a2r10 = format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+  if (image == VK_NULL_HANDLE || !width || !height ||
+      !(is_rgba8 || is_bgra8 || is_a2b10 || is_a2r10)) {
+    if (!unsupported_logged) {
+      unsupported_logged = true;
+      REXGPU_WARN("Headless shot: unsupported swap source (image {:p}, format {}, {}x{})",
+                  static_cast<void*>(image), uint32_t(format), width, height);
+    }
+    return;
+  }
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  VkDeviceSize buffer_size = VkDeviceSize(width) * height * 4;
+  VkBuffer buffer;
+  VkDeviceMemory buffer_memory;
+  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+          vulkan_device, buffer_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+          ui::vulkan::util::MemoryPurpose::kReadback, buffer, buffer_memory)) {
+    REXGPU_WARN("Headless shot: readback buffer creation failed");
+    return;
+  }
+  VkCommandPool command_pool = VK_NULL_HANDLE;
+  VkFence fence = VK_NULL_HANDLE;
+  bool copied = false;
+  do {
+    VkCommandPoolCreateInfo pool_info = {};
+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    pool_info.queueFamilyIndex = vulkan_device->queue_family_graphics_compute();
+    if (dfn.vkCreateCommandPool(device, &pool_info, nullptr, &command_pool) != VK_SUCCESS) {
+      command_pool = VK_NULL_HANDLE;
+      break;
+    }
+    VkCommandBufferAllocateInfo alloc_info = {};
+    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    alloc_info.commandPool = command_pool;
+    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc_info.commandBufferCount = 1;
+    VkCommandBuffer command_buffer;
+    if (dfn.vkAllocateCommandBuffers(device, &alloc_info, &command_buffer) != VK_SUCCESS) {
+      break;
+    }
+    VkCommandBufferBeginInfo begin_info = {};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (dfn.vkBeginCommandBuffer(command_buffer, &begin_info) != VK_SUCCESS) {
+      break;
+    }
+    VkImageMemoryBarrier image_barrier = {};
+    image_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    image_barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    image_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    image_barrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    image_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    image_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    image_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    image_barrier.image = image;
+    image_barrier.subresourceRange = ui::vulkan::util::InitializeSubresourceRange();
+    dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                             &image_barrier);
+    VkBufferImageCopy region = {};
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = width;
+    region.imageExtent.height = height;
+    region.imageExtent.depth = 1;
+    dfn.vkCmdCopyImageToBuffer(command_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               buffer, 1, &region);
+    VkBufferMemoryBarrier buffer_barrier = {};
+    buffer_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    buffer_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    buffer_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buffer_barrier.buffer = buffer;
+    buffer_barrier.size = VK_WHOLE_SIZE;
+    std::swap(image_barrier.srcAccessMask, image_barrier.dstAccessMask);
+    std::swap(image_barrier.oldLayout, image_barrier.newLayout);
+    dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
+                             nullptr, 1, &buffer_barrier, 1, &image_barrier);
+    if (dfn.vkEndCommandBuffer(command_buffer) != VK_SUCCESS) {
+      break;
+    }
+    VkFenceCreateInfo fence_info = {};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (dfn.vkCreateFence(device, &fence_info, nullptr, &fence) != VK_SUCCESS) {
+      fence = VK_NULL_HANDLE;
+      break;
+    }
+    VkSubmitInfo submit_info = {};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &command_buffer;
+    VkResult submit_result;
+    {
+      const ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
+          vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
+      submit_result = dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, fence);
+    }
+    if (submit_result != VK_SUCCESS) {
+      break;
+    }
+    copied = dfn.vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)) == VK_SUCCESS;
+  } while (false);
+  if (fence != VK_NULL_HANDLE) {
+    dfn.vkDestroyFence(device, fence, nullptr);
+  }
+  if (command_pool != VK_NULL_HANDLE) {
+    dfn.vkDestroyCommandPool(device, command_pool, nullptr);
+  }
+  dfn.vkDestroyBuffer(device, buffer, nullptr);
+  void* mapping = nullptr;
+  if (!copied ||
+      dfn.vkMapMemory(device, buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapping) != VK_SUCCESS) {
+    REXGPU_WARN("Headless shot: copy or map failed");
+    dfn.vkFreeMemory(device, buffer_memory, nullptr);
+    return;
+  }
+  VkMappedMemoryRange range = {};
+  range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+  range.memory = buffer_memory;
+  range.size = VK_WHOLE_SIZE;
+  dfn.vkInvalidateMappedMemoryRanges(device, 1, &range);
+  uint32_t out_width = std::max(uint32_t(1), width / 2);
+  uint32_t out_height = std::max(uint32_t(1), height / 2);
+  std::vector<uint8_t> rgb(size_t(out_width) * out_height * 3);
+  const uint32_t* pixels = static_cast<const uint32_t*>(mapping);
+  uint64_t luma_sum = 0;
+  for (uint32_t y = 0; y < out_height; ++y) {
+    for (uint32_t x = 0; x < out_width; ++x) {
+      uint32_t p = pixels[size_t(y * 2) * width + x * 2];
+      uint32_t r, g, b;
+      if (is_rgba8 || is_bgra8) {
+        r = p & 0xFF;
+        g = (p >> 8) & 0xFF;
+        b = (p >> 16) & 0xFF;
+        if (is_bgra8) {
+          std::swap(r, b);
+        }
+      } else {
+        r = (p & 0x3FF) >> 2;
+        g = ((p >> 10) & 0x3FF) >> 2;
+        b = ((p >> 20) & 0x3FF) >> 2;
+        if (is_a2r10) {
+          std::swap(r, b);
+        }
+      }
+      if (rb_swap) {
+        std::swap(r, b);
+      }
+      uint8_t* o = rgb.data() + (size_t(y) * out_width + x) * 3;
+      o[0] = uint8_t(r);
+      o[1] = uint8_t(g);
+      o[2] = uint8_t(b);
+      luma_sum += (r * 299 + g * 587 + b * 114) / 1000;
+    }
+  }
+  dfn.vkFreeMemory(device, buffer_memory, nullptr);
+  uint64_t ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count());
+  char name[96];
+  std::snprintf(name, sizeof(name), "/shot-%06llu-%llu.png",
+                static_cast<unsigned long long>(swap_index), static_cast<unsigned long long>(ms));
+  std::string path = REXCVAR_GET(headless_shot_dir) + name;
+  bool ok = HeadlessWritePng(path, out_width, out_height, rgb);
+  REXGPU_INFO("Headless shot #{} {}: {}x{} fmt {} mean luma {} -> {}", swap_index,
+              ok ? "written" : "WRITE FAILED", out_width, out_height, uint32_t(format),
+              luma_sum / (uint64_t(out_width) * out_height), path);
+}
+
+}  // namespace
+#endif  // __ANDROID__
+
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
@@ -2279,7 +2591,49 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
     return;
   ui::Presenter* presenter = graphics_system_->presenter();
   if (!presenter) {
+#ifdef __ANDROID__
+    // Headless (no presenter): still close the frame so per-frame fences,
+    // cache trimming and pool reclaim run; log the swap count sparsely.
+    static uint64_t headless_swap_count = 0;
+    ++headless_swap_count;
+    if (headless_swap_count == 1 || headless_swap_count % 300 == 0) {
+      REXGPU_INFO("Headless swap #{} ({}x{}), no presenter", headless_swap_count,
+                  frontbuffer_width, frontbuffer_height);
+    }
+    if (BeginSubmission(true)) {
+      // Optional periodic dump of the swap source (rate-limited by time).
+      static auto last_shot_time = std::chrono::steady_clock::now();
+      uint32_t shot_interval_s = REXCVAR_GET(headless_shot_interval_s);
+      bool shot_due = false;
+      if (shot_interval_s) {
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_shot_time >= std::chrono::seconds(shot_interval_s)) {
+          last_shot_time = now;
+          shot_due = true;
+        }
+      }
+      VkImage shot_image = VK_NULL_HANDLE;
+      VkFormat shot_format = VK_FORMAT_UNDEFINED;
+      uint32_t shot_width = 0, shot_height = 0;
+      bool shot_rb_swap = false;
+      if (shot_due) {
+        xenos::TextureFormat shot_guest_format;
+        if (texture_cache_->RequestSwapTexture(shot_width, shot_height, shot_guest_format,
+                                               nullptr, nullptr, &shot_rb_swap) !=
+            VK_NULL_HANDLE) {
+          shot_image = HeadlessLastSwapImage(&shot_format);
+          SubmitBarriers(true);
+        }
+      }
+      EndSubmission(true);
+      if (shot_image != VK_NULL_HANDLE) {
+        HeadlessDumpFrame(GetVulkanDevice(), shot_image, shot_format, shot_width, shot_height,
+                          shot_rb_swap, headless_swap_count);
+      }
+    }
+#else
     REXGPU_ERROR("XELOG_GPU PRESENT: NO PRESENTER");
+#endif
     return;
   }
 
@@ -4689,15 +5043,43 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   return true;
 }
 
+uint32_t VulkanCommandProcessor::AlignReadbackBufferSize(uint32_t size) {
+  if (size < 1 * 1024 * 1024) {
+    return rex::align(size, 256u * 1024u);
+  }
+  if (size < 4 * 1024 * 1024) {
+    return rex::align(size, 1u * 1024u * 1024u);
+  }
+  // Originally always 16 MiB (kReadbackBufferSizeIncrement). Buffers are keyed
+  // by the exact length, so a coarse alignment only wastes host-visible memory.
+  uint32_t align_kb = REXCVAR_GET(vulkan_readback_buffer_align_kb);
+  if (!align_kb) {
+    return rex::align(size, kReadbackBufferSizeIncrement);
+  }
+  // Round down to a power of two in [64 KiB, 64 MiB].
+  align_kb = std::min(std::max(align_kb, uint32_t(64)), uint32_t(64 * 1024));
+  uint32_t align = 64u * 1024u;
+  while (align * 2 <= align_kb * 1024u) {
+    align <<= 1;
+  }
+  return rex::align(size, align);
+}
+
+uint64_t VulkanCommandProcessor::GetReadbackBufferEvictionAgeFrames() {
+  // Never below the frames in flight (+ margin) so in-use buffers aren't freed.
+  return std::max(uint64_t(REXCVAR_GET(vulkan_readback_eviction_frames)),
+                  uint64_t(kMaxFramesInFlight) + 5);
+}
+
 void VulkanCommandProcessor::EvictOldReadbackBuffers(
     std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map) {
   if (buffer_map.empty()) {
     return;
   }
 
-  const uint64_t eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
-                                            ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
-                                            : 0;
+  const uint64_t eviction_age_frames = GetReadbackBufferEvictionAgeFrames();
+  const uint64_t eviction_frame_floor =
+      (frame_current_ > eviction_age_frames) ? (frame_current_ - eviction_age_frames) : 0;
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -4943,6 +5325,178 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
   sample_counts->StencilFail_B = 0;
 }
 
+#ifdef __ANDROID__
+namespace {
+int64_t GpuTimingNowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+}  // namespace
+
+bool VulkanCommandProcessor::GpuTimingWriteBegin(VkCommandBuffer command_buffer,
+                                                 uint64_t submission) {
+  if (REXCVAR_GET(vk_gpu_timing_log_s) <= 0 || gpu_timing_unsupported_) {
+    return false;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (gpu_timing_query_pool_ == VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanInstance::Functions& ifn =
+        vulkan_device->vulkan_instance()->functions();
+    const VkPhysicalDevice physical_device = vulkan_device->physical_device();
+    VkPhysicalDeviceProperties physical_device_properties;
+    ifn.vkGetPhysicalDeviceProperties(physical_device, &physical_device_properties);
+    uint32_t queue_family_count = 0;
+    ifn.vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &queue_family_count, nullptr);
+    std::vector<VkQueueFamilyProperties> queue_families(queue_family_count);
+    ifn.vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &queue_family_count,
+                                                 queue_families.data());
+    const uint32_t queue_family = vulkan_device->queue_family_graphics_compute();
+    const uint32_t valid_bits =
+        queue_family < queue_family_count ? queue_families[queue_family].timestampValidBits : 0;
+    const float period = physical_device_properties.limits.timestampPeriod;
+    gpu_timing_cmd_write_timestamp_ = reinterpret_cast<PFN_vkCmdWriteTimestamp>(
+        ifn.vkGetDeviceProcAddr(device, "vkCmdWriteTimestamp"));
+    gpu_timing_get_query_pool_results_ = reinterpret_cast<PFN_vkGetQueryPoolResults>(
+        ifn.vkGetDeviceProcAddr(device, "vkGetQueryPoolResults"));
+    bool supported = valid_bits != 0 && period > 0.0f && gpu_timing_cmd_write_timestamp_ &&
+                     gpu_timing_get_query_pool_results_;
+    if (supported) {
+      VkQueryPoolCreateInfo pool_info = {};
+      pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+      pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      pool_info.queryCount = 2 * kGpuTimingRingSize;
+      supported = dfn.vkCreateQueryPool(device, &pool_info, nullptr, &gpu_timing_query_pool_) ==
+                  VK_SUCCESS;
+      if (!supported) {
+        gpu_timing_query_pool_ = VK_NULL_HANDLE;
+      }
+    }
+    if (!supported) {
+      REXGPU_WARN(
+          "vk_gpu_timing: timestamps unavailable (queue family {} timestampValidBits {}, "
+          "timestampComputeAndGraphics {}, timestampPeriod {}), disabled",
+          queue_family, valid_bits, physical_device_properties.limits.timestampComputeAndGraphics,
+          period);
+      gpu_timing_unsupported_ = true;
+      return false;
+    }
+    gpu_timing_period_ns_ = double(period);
+    gpu_timing_valid_mask_ = valid_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << valid_bits) - 1;
+    gpu_timing_slot_submission_.fill(0);
+    gpu_timing_last_end_ticks_ = 0;
+    gpu_timing_window_start_ns_ = GpuTimingNowNs();
+    REXGPU_INFO(
+        "vk_gpu_timing: enabled, queue family {} timestampValidBits {} "
+        "timestampComputeAndGraphics {} timestampPeriod {} ns, ring {} submissions",
+        queue_family, valid_bits, physical_device_properties.limits.timestampComputeAndGraphics,
+        period, kGpuTimingRingSize);
+  }
+  const uint32_t slot = uint32_t(submission % kGpuTimingRingSize);
+  if (gpu_timing_slot_submission_[slot] && gpu_timing_slot_submission_[slot] != submission) {
+    // More than kGpuTimingRingSize submissions in flight - leave this one untimed.
+    ++gpu_timing_skipped_;
+    return false;
+  }
+  gpu_timing_slot_submission_[slot] = submission;
+  dfn.vkCmdResetQueryPool(command_buffer, gpu_timing_query_pool_, slot * 2, 2);
+  gpu_timing_cmd_write_timestamp_(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  gpu_timing_query_pool_, slot * 2);
+  return true;
+}
+
+void VulkanCommandProcessor::GpuTimingWriteEnd(VkCommandBuffer command_buffer,
+                                               uint64_t submission) {
+  const uint32_t slot = uint32_t(submission % kGpuTimingRingSize);
+  gpu_timing_cmd_write_timestamp_(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                  gpu_timing_query_pool_, slot * 2 + 1);
+}
+
+void VulkanCommandProcessor::GpuTimingCollect(uint64_t first_submission,
+                                              uint64_t last_submission) {
+  if (gpu_timing_query_pool_ == VK_NULL_HANDLE) {
+    return;
+  }
+  const VkDevice device = GetVulkanDevice()->device();
+  const uint64_t mask = gpu_timing_valid_mask_;
+  for (uint64_t submission = first_submission; submission <= last_submission; ++submission) {
+    const uint32_t slot = uint32_t(submission % kGpuTimingRingSize);
+    if (gpu_timing_slot_submission_[slot] != submission) {
+      continue;
+    }
+    gpu_timing_slot_submission_[slot] = 0;
+    uint64_t ticks[2];
+    if (gpu_timing_get_query_pool_results_(device, gpu_timing_query_pool_, slot * 2, 2,
+                                           sizeof(ticks), ticks, sizeof(uint64_t),
+                                           VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+      ++gpu_timing_skipped_;
+      continue;
+    }
+    const uint64_t start = ticks[0] & mask;
+    const uint64_t end = ticks[1] & mask;
+    const double duration_ns = double((end - start) & mask) * gpu_timing_period_ns_;
+    gpu_timing_sum_ns_ += duration_ns;
+    gpu_timing_max_ns_ = std::max(gpu_timing_max_ns_, duration_ns);
+    ++gpu_timing_submissions_;
+    // Union of the busy intervals: only count the part after the latest end
+    // seen so far (submissions complete in order on the one queue).
+    if (end < start || (gpu_timing_last_end_ticks_ > end &&
+                        gpu_timing_last_end_ticks_ - end > (mask >> 1))) {
+      // Counter wrapped.
+      gpu_timing_union_ns_ += duration_ns;
+      gpu_timing_last_end_ticks_ = end;
+    } else {
+      const uint64_t union_start = std::max(start, gpu_timing_last_end_ticks_);
+      if (end > union_start) {
+        gpu_timing_union_ns_ += double(end - union_start) * gpu_timing_period_ns_;
+      }
+      gpu_timing_last_end_ticks_ = std::max(gpu_timing_last_end_ticks_, end);
+    }
+  }
+
+  const int32_t interval_s = REXCVAR_GET(vk_gpu_timing_log_s);
+  if (interval_s <= 0) {
+    return;
+  }
+  const int64_t now_ns = GpuTimingNowNs();
+  const int64_t wall_ns = now_ns - gpu_timing_window_start_ns_;
+  if (wall_ns < int64_t(interval_s) * INT64_C(1000000000)) {
+    return;
+  }
+  const double wall_s = double(wall_ns) * 1e-9;
+  const double busy_s = gpu_timing_sum_ns_ * 1e-9;
+  const double union_s = gpu_timing_union_ns_ * 1e-9;
+  const double fence_wait_s = double(gpu_timing_fence_wait_ns_) * 1e-9;
+  const double avg_ms =
+      gpu_timing_submissions_ ? gpu_timing_sum_ns_ * 1e-6 / double(gpu_timing_submissions_) : 0.0;
+  REXGPU_INFO(
+      "vk_gpu_timing: wall={:.2f}s gpu_busy={:.2f}s ({:.0f}%) gpu_union={:.2f}s ({:.0f}%) "
+      "submissions={} avg_gpu={:.1f}ms max_gpu={:.1f}ms fence_wait={:.2f}s ({:.0f}%) skipped={}",
+      wall_s, busy_s, 100.0 * busy_s / wall_s, union_s, 100.0 * union_s / wall_s,
+      gpu_timing_submissions_, avg_ms, gpu_timing_max_ns_ * 1e-6, fence_wait_s,
+      100.0 * fence_wait_s / wall_s, gpu_timing_skipped_);
+  gpu_timing_window_start_ns_ = now_ns;
+  gpu_timing_submissions_ = 0;
+  gpu_timing_skipped_ = 0;
+  gpu_timing_sum_ns_ = 0.0;
+  gpu_timing_union_ns_ = 0.0;
+  gpu_timing_max_ns_ = 0.0;
+  gpu_timing_fence_wait_ns_ = 0;
+}
+
+void VulkanCommandProcessor::GpuTimingShutdown() {
+  if (gpu_timing_query_pool_ != VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+    vulkan_device->functions().vkDestroyQueryPool(vulkan_device->device(),
+                                                  gpu_timing_query_pool_, nullptr);
+    gpu_timing_query_pool_ = VK_NULL_HANDLE;
+  }
+  gpu_timing_slot_submission_.fill(0);
+}
+#endif  // __ANDROID__
+
 void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_submission) {
   // Only report once, no need to retry a wait that won't succeed anyway.
   if (device_lost_) {
@@ -4970,9 +5524,19 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     // defined by vkQueueSubmit additionally include in the first
     // synchronization scope all commands that occur earlier in submission
     // order."
+#ifdef __ANDROID__
+    const bool gpu_timing_wait =
+        gpu_timing_query_pool_ != VK_NULL_HANDLE && REXCVAR_GET(vk_gpu_timing_log_s) > 0;
+    const int64_t gpu_timing_wait_start_ns = gpu_timing_wait ? GpuTimingNowNs() : 0;
+#endif
     VkResult wait_result =
         dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
                             submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
+#ifdef __ANDROID__
+    if (gpu_timing_wait) {
+      gpu_timing_fence_wait_ns_ += GpuTimingNowNs() - gpu_timing_wait_start_ns;
+    }
+#endif
     if (wait_result == VK_SUCCESS) {
       fences_awaited += await_submission - submission_completed_;
     } else {
@@ -5014,6 +5578,9 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
                       submissions_in_flight_fences_awaited_end);
   submissions_in_flight_fences_.erase(submissions_in_flight_fences_.cbegin(),
                                       submissions_in_flight_fences_awaited_end);
+#ifdef __ANDROID__
+  GpuTimingCollect(submission_completed_ + 1, submission_completed_ + fences_awaited);
+#endif
   submission_completed_ += fences_awaited;
 
   // Reclaim semaphores.
@@ -5385,7 +5952,16 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       REXGPU_ERROR("Failed to begin a Vulkan command buffer");
       return false;
     }
+#ifdef __ANDROID__
+    const bool gpu_timing_written =
+        GpuTimingWriteBegin(command_buffer.buffer, GetCurrentSubmission());
+#endif
     deferred_command_buffer_.Execute(command_buffer.buffer);
+#ifdef __ANDROID__
+    if (gpu_timing_written) {
+      GpuTimingWriteEnd(command_buffer.buffer, GetCurrentSubmission());
+    }
+#endif
     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
       REXGPU_ERROR("Failed to end a Vulkan command buffer");
       return false;

@@ -13,6 +13,12 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#ifdef __ANDROID__
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <vector>
+#endif  // __ANDROID__
 
 #include <fmt/format.h>
 
@@ -59,6 +65,58 @@ REXCVAR_DEFINE_BOOL(precise_guest_sleep, true, "Kernel",
 REXCVAR_DEFINE_BOOL(tls_bounds_fix, true, "Kernel",
                     "Thread TLS: allocate whole groups of 4 slots (as the process slot bitmap "
                     "does) and reject slot indices past the end of the slot area");
+
+#ifdef __ANDROID__
+REXCVAR_DEFINE_BOOL(kthread_kernel_time_tick, true, "Kernel",
+                    "Advance X_KTHREAD+0x58 (KernelTime on the console) as a 1 ms tick from a "
+                    "host thread. The title's D3D ring-buffer spin uses it as its timeout clock; "
+                    "left at 0 that spin can never time out");
+
+namespace {
+// Guest X_KTHREAD addresses of live threads, written by one host ticker thread.
+std::mutex g_kthread_tick_lock;
+std::vector<uint32_t> g_kthread_tick_threads;
+rex::memory::Memory* g_kthread_tick_memory = nullptr;
+
+void KThreadTickRegister(rex::memory::Memory* memory, uint32_t kthread) {
+  if (!REXCVAR_GET(kthread_kernel_time_tick) || !kthread) {
+    return;
+  }
+  static std::once_flag started;
+  {
+    std::lock_guard<std::mutex> lock(g_kthread_tick_lock);
+    g_kthread_tick_memory = memory;
+    g_kthread_tick_threads.push_back(kthread);
+  }
+  std::call_once(started, [] {
+    std::thread([] {
+      const auto start = std::chrono::steady_clock::now();
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const uint32_t tick = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::steady_clock::now() - start)
+                                           .count());
+        const uint32_t be_tick = rex::byte_swap(tick);
+        std::lock_guard<std::mutex> lock(g_kthread_tick_lock);
+        for (uint32_t kthread : g_kthread_tick_threads) {
+          auto* guest = g_kthread_tick_memory->TranslateVirtual<uint8_t*>(kthread);
+          std::memcpy(guest + offsetof(rex::system::X_KTHREAD, unk_58), &be_tick, 4);
+        }
+      }
+    }).detach();
+    REXSYS_INFO("kthread_kernel_time_tick: X_KTHREAD+0x58 ticker started (1 ms)");
+  });
+}
+
+void KThreadTickUnregister(uint32_t kthread) {
+  std::lock_guard<std::mutex> lock(g_kthread_tick_lock);
+  auto it = std::find(g_kthread_tick_threads.begin(), g_kthread_tick_threads.end(), kthread);
+  if (it != g_kthread_tick_threads.end()) {
+    g_kthread_tick_threads.erase(it);
+  }
+}
+}  // namespace
+#endif  // __ANDROID__
 
 namespace rex::system {
 
@@ -112,6 +170,9 @@ XThread::~XThread() {
 
   // Unregister first to prevent lookups while deleting.
   kernel_state_->UnregisterThread(this);
+#ifdef __ANDROID__
+  KThreadTickUnregister(guest_object());
+#endif  // __ANDROID__
 
   thread_.reset();
 
@@ -298,6 +359,9 @@ void XThread::InitializeGuestObject() {
   guest_thread->last_error = 0;
   guest_thread->creation_flags = creation_params_.creation_flags;
   guest_thread->unk_17C = 1;
+#ifdef __ANDROID__
+  KThreadTickRegister(memory(), guest_ptr);
+#endif  // __ANDROID__
 }
 
 bool XThread::AllocateStack(uint32_t size) {

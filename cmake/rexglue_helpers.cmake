@@ -8,6 +8,19 @@
 #==========================================================
 include_guard(GLOBAL)
 
+# Headless host entry point (src/ui/headless_main.cpp) instead of the SDL one.
+# Default ON for Android, where SDL video/audio/gamepad need a JavaVM that an
+# executable launched from `adb shell` never has.
+if(ANDROID)
+    set(_rexglue_headless_main_default ON)
+else()
+    set(_rexglue_headless_main_default OFF)
+endif()
+option(REXGLUE_HEADLESS_MAIN
+    "Build host apps with the headless entry point (no SDL window, nop audio/input)"
+    ${_rexglue_headless_main_default})
+unset(_rexglue_headless_main_default)
+
 function(_rexglue_stage_macos_vulkan_runtime target_name)
     if(TARGET Vulkan::Loader AND TARGET MoltenVK::MoltenVK)
         set(_rexglue_vulkan_loader Vulkan::Loader)
@@ -66,7 +79,8 @@ endfunction()
 # rexglue_configure_target(<target>) - Host application
 #
 # Adds:
-#   - SDL3 entry point source (windowed_app_main_sdl.cpp)
+#   - SDL3 entry point source (windowed_app_main_sdl.cpp), or headless_main.cpp
+#     plus REXGLUE_HEADLESS=1 when REXGLUE_HEADLESS_MAIN is ON
 #   - ReXApp base class source (rex_app.cpp)
 #   - Build-config define for the version stamp
 #   - $ORIGIN RPATH on UNIX so the host finds librexruntime.so next to itself
@@ -77,9 +91,20 @@ endfunction()
 function(rexglue_configure_target target_name)
     cmake_parse_arguments(ARG "" "" "GPU_PLUGINS" ${ARGN})
 
-    target_sources(${target_name} PRIVATE
-        ${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp
-        ${REXGLUE_SHARE_DIR}/rex_app.cpp)
+    if(REXGLUE_HEADLESS_MAIN)
+        # No SDL, no window: headless_main.cpp drives the same ReXApp subclass
+        # (REX_DEFINE_APP), and rex_app.cpp skips presentation and uses the nop
+        # audio/input backends. XE_UI_WINDOWED_APPS_IN_LIBRARY is not forced on
+        # for this target, so REX_DEFINE_APP defines GetWindowedAppCreator.
+        target_sources(${target_name} PRIVATE
+            ${REXGLUE_SHARE_DIR}/headless_main.cpp
+            ${REXGLUE_SHARE_DIR}/rex_app.cpp)
+        target_compile_definitions(${target_name} PRIVATE REXGLUE_HEADLESS=1)
+    else()
+        target_sources(${target_name} PRIVATE
+            ${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp
+            ${REXGLUE_SHARE_DIR}/rex_app.cpp)
+    endif()
 
     target_compile_definitions(${target_name} PRIVATE
         REXGLUE_BUILD_CONFIG="$<CONFIG>")

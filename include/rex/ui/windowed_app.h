@@ -24,8 +24,10 @@
 #include <rex/platform.h>
 #include <rex/ui/windowed_app_context.h>
 
-#if REX_PLATFORM_ANDROID
-// Multiple apps in a single library instead of separate executables.
+#if REX_PLATFORM_ANDROID && !defined(REXGLUE_HEADLESS)
+// Multiple apps in a single library instead of separate executables. Not for
+// the headless executable (REXGLUE_HEADLESS), whose headless_main.cpp needs
+// GetWindowedAppCreator like the desktop SDL main.
 #define XE_UI_WINDOWED_APPS_IN_LIBRARY 1
 #endif
 

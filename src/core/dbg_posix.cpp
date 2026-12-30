@@ -25,6 +25,15 @@
 
 #include <rex/dbg.h>
 
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#include <unwind.h>
+
+#include <cstdint>
+
+#include <rex/logging.h>
+#endif
+
 namespace rex::debug {
 
 bool IsDebuggerAttached() {
@@ -58,7 +67,46 @@ bool IsDebuggerAttached() {
 #endif
 }
 
+#if defined(__ANDROID__)
+namespace {
+struct BreakTrace {
+  int depth = 0;
+};
+_Unwind_Reason_Code BreakTraceFrame(struct _Unwind_Context* context, void* arg) {
+  auto* trace = static_cast<BreakTrace*>(arg);
+  uintptr_t pc = _Unwind_GetIP(context);
+  if (!pc || trace->depth >= 32) {
+    return _URC_END_OF_STACK;
+  }
+  Dl_info info = {};
+  if (dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname) {
+    REXLOG_CRITICAL("  #{:02} pc {:#x} {}+{:#x} ({})", trace->depth, pc, info.dli_fname,
+                    pc - reinterpret_cast<uintptr_t>(info.dli_fbase),
+                    info.dli_sname ? info.dli_sname : "?");
+  } else {
+    REXLOG_CRITICAL("  #{:02} pc {:#x}", trace->depth, pc);
+  }
+  ++trace->depth;
+  return _URC_NO_REASON;
+}
+}  // namespace
+#endif
+
 void Break() {
+#if defined(__ANDROID__)
+  // Android bring-up: log who asked for the break, and only trap when a debugger is attached
+  // ("Breaks into the debugger if it is attached", dbg.h). Raising SIGTRAP with no debugger also
+  // replaces debuggerd's handler, so the next trap kills the process with no tombstone.
+  REXLOG_CRITICAL("debug::Break() called (debugger attached: {}); backtrace:", IsDebuggerAttached());
+  BreakTrace trace;
+  _Unwind_Backtrace(BreakTraceFrame, &trace);
+  if (auto logger = ::rex::GetLogger()) {
+    logger->flush();
+  }
+  if (!IsDebuggerAttached()) {
+    return;
+  }
+#endif
   static std::once_flag flag;
   std::call_once(flag, []() {
     // Install handler for sigtrap only once

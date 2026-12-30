@@ -980,6 +980,18 @@ uint64_t VulkanTextureCache::GetSubmissionToAwaitOnSamplerOverflow(
   return sampler_used->second.last_usage_submission;
 }
 
+#ifdef __ANDROID__
+// Headless frame dump: the image and host format of the last swap source.
+static VkImage g_headless_last_swap_image = VK_NULL_HANDLE;
+static VkFormat g_headless_last_swap_format = VK_FORMAT_UNDEFINED;
+VkImage HeadlessLastSwapImage(VkFormat* format_out) {
+  if (format_out) {
+    *format_out = g_headless_last_swap_format;
+  }
+  return g_headless_last_swap_image;
+}
+#endif
+
 VkImageView VulkanTextureCache::RequestSwapTexture(uint32_t& width_scaled_out,
                                                    uint32_t& height_scaled_out,
                                                    xenos::TextureFormat& format_out,
@@ -1040,6 +1052,10 @@ VkImageView VulkanTextureCache::RequestSwapTexture(uint32_t& width_scaled_out,
   width_scaled_out = key.GetWidth() * (key.scaled_resolve ? draw_resolution_scale_x() : 1);
   height_scaled_out = key.GetHeight() * (key.scaled_resolve ? draw_resolution_scale_y() : 1);
   format_out = key.format;
+#ifdef __ANDROID__
+  g_headless_last_swap_image = texture->image();
+  g_headless_last_swap_format = GetHostFormatPair(key).format_unsigned.format;
+#endif
   return texture_view;
 }
 

@@ -10,6 +10,7 @@
  */
 
 #include <atomic>
+#include <rex/atomic_ref.h>
 #include <bit>
 #include <cstdint>
 #include <vector>
@@ -64,7 +65,7 @@ constexpr uint32_t kXObjSignatureStored = std::endian::native == std::endian::bi
                                               : rex::byte_swap(static_cast<uint32_t>(kXObjSignature));
 
 bool IsAtomicRefAligned(const uint32_t* p) {
-  return reinterpret_cast<uintptr_t>(p) % std::atomic_ref<uint32_t>::required_alignment == 0;
+  return reinterpret_cast<uintptr_t>(p) % rex::atomic_ref<uint32_t>::required_alignment == 0;
 }
 
 // XObject::StashHandle (xobject.h) writes the signature before the handle.
@@ -75,7 +76,7 @@ void StashHandleOrdered(X_DISPATCH_HEADER* header, uint32_t handle) {
   header->wait_list_blink = handle;
   uint32_t* flink = &header->wait_list_flink.value;
   if (IsAtomicRefAligned(flink)) {
-    std::atomic_ref<uint32_t>(*flink).store(kXObjSignatureStored, std::memory_order_release);
+    rex::atomic_ref<uint32_t>(*flink).store(kXObjSignatureStored, std::memory_order_release);
   } else {
     std::atomic_thread_fence(std::memory_order_release);
     header->wait_list_flink = kXObjSignature;
@@ -94,7 +95,7 @@ object_ref<XObject> LookupStashedObjectFast(KernelState* kernel_state,
   }
   // Pairs with the release store in StashHandleOrdered: once the signature is
   // visible, so are the handle and the fully set-up object it names.
-  if (std::atomic_ref<uint32_t>(*flink).load(std::memory_order_acquire) != kXObjSignatureStored) {
+  if (rex::atomic_ref<uint32_t>(*flink).load(std::memory_order_acquire) != kXObjSignatureStored) {
     return object_ref<XObject>();
   }
   uint32_t handle = header->wait_list_blink;

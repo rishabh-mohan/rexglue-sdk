@@ -13,8 +13,15 @@
 #define VMA_IMPLEMENTATION
 #include <cstring>
 
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ui/vulkan/mem_alloc.h>
+
+REXCVAR_DEFINE_UINT32(vulkan_vma_large_heap_block_size_mb, 32, "UI/Vulkan",
+                      "Preferred VMA memory block size in MiB for heaps larger than 1 GiB "
+                      "(texture cache). Smaller blocks leave less unused slack. 0 = VMA default "
+                      "(256 MiB)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex {
 namespace ui {
@@ -30,6 +37,10 @@ VmaAllocator CreateVmaAllocator(const VulkanDevice* const vulkan_device,
 
   VmaVulkanFunctions vma_vulkan_functions = {};
   VmaAllocatorCreateInfo allocator_create_info = {};
+
+  // 0 makes VMA use VMA_DEFAULT_LARGE_HEAP_BLOCK_SIZE (256 MiB).
+  allocator_create_info.preferredLargeHeapBlockSize =
+      VkDeviceSize(REXCVAR_GET(vulkan_vma_large_heap_block_size_mb)) << 20;
 
   vma_vulkan_functions.vkGetInstanceProcAddr = ifn.vkGetInstanceProcAddr;
   vma_vulkan_functions.vkGetDeviceProcAddr = ifn.vkGetDeviceProcAddr;

@@ -457,15 +457,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
-  static inline uint32_t AlignReadbackBufferSize(uint32_t size) {
-    if (size < 1 * 1024 * 1024) {
-      return rex::align(size, 256u * 1024u);
-    }
-    if (size < 4 * 1024 * 1024) {
-      return rex::align(size, 1u * 1024u * 1024u);
-    }
-    return rex::align(size, kReadbackBufferSizeIncrement);
-  }
+  // >= 4 MiB alignment and the eviction age come from the
+  // vulkan_readback_buffer_align_kb / vulkan_readback_eviction_frames cvars.
+  static uint32_t AlignReadbackBufferSize(uint32_t size);
+  static uint64_t GetReadbackBufferEvictionAgeFrames();
   static inline uint64_t MakeReadbackResolveKey(uint32_t address, uint32_t length) {
     return (uint64_t(address) << 32) | uint64_t(length);
   }
@@ -741,6 +736,31 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint32_t host_index = UINT32_MAX;
     bool valid = false;
   } active_occlusion_query_;
+#ifdef __ANDROID__
+  // vk_gpu_timing_log_s diagnostic: a TOP/BOTTOM_OF_PIPE timestamp pair per
+  // submission in a ring, read back when the submission's fence completes.
+  bool GpuTimingWriteBegin(VkCommandBuffer command_buffer, uint64_t submission);
+  void GpuTimingWriteEnd(VkCommandBuffer command_buffer, uint64_t submission);
+  void GpuTimingCollect(uint64_t first_submission, uint64_t last_submission);
+  void GpuTimingShutdown();
+  static constexpr uint32_t kGpuTimingRingSize = 256;  // Submissions, 2 queries each.
+  VkQueryPool gpu_timing_query_pool_ = VK_NULL_HANDLE;
+  PFN_vkCmdWriteTimestamp gpu_timing_cmd_write_timestamp_ = nullptr;
+  PFN_vkGetQueryPoolResults gpu_timing_get_query_pool_results_ = nullptr;
+  bool gpu_timing_unsupported_ = false;
+  double gpu_timing_period_ns_ = 0.0;
+  uint64_t gpu_timing_valid_mask_ = 0;
+  // Submission whose queries occupy each ring slot, 0 if free.
+  std::array<uint64_t, kGpuTimingRingSize> gpu_timing_slot_submission_{};
+  uint64_t gpu_timing_last_end_ticks_ = 0;
+  int64_t gpu_timing_window_start_ns_ = 0;
+  uint64_t gpu_timing_submissions_ = 0;
+  uint64_t gpu_timing_skipped_ = 0;
+  double gpu_timing_sum_ns_ = 0.0;
+  double gpu_timing_union_ns_ = 0.0;
+  double gpu_timing_max_ns_ = 0.0;
+  int64_t gpu_timing_fence_wait_ns_ = 0;
+#endif  // __ANDROID__
   struct VertexBufferState {
     uint32_t address = UINT32_MAX;
     uint32_t size = UINT32_MAX;

@@ -160,6 +160,12 @@ if(NOT WIN32)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
+if(ANDROID)
+    # NDK r27's libc++ 18 keeps std::jthread/std::stop_token (timer_queue.cpp)
+    # behind the experimental gate; both are header-only there.
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fexperimental-library>)
+endif()
+
 # Global compile options
 add_compile_options(
     -fno-strict-aliasing

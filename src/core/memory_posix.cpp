@@ -52,9 +52,9 @@
 #include <sys/ioctl.h>
 
 #include <linux/ashmem.h>
+#include <sys/mman.h>
 
-// TODO(tomc): Android or maybe na. idk
-// #include "xenia/base/main_android.h"
+#include <rex/main_android.h>
 #endif
 
 namespace rex {
@@ -434,6 +434,18 @@ uint32_t LastOsError() { return static_cast<uint32_t>(errno); }
 FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
                                           PageAccess access, bool commit) {
 #if REX_PLATFORM_ANDROID
+  // memfd (API 30+; bionic declares memfd_create in <sys/mman.h>). Sparse, so
+  // the 4.5 GiB guest backing costs nothing until touched.
+  {
+    int memfd = memfd_create(path.filename().c_str(), MFD_CLOEXEC);
+    if (memfd >= 0) {
+      if (ftruncate64(memfd, static_cast<off64_t>(length)) == 0) {
+        return static_cast<FileMappingHandle>(memfd);
+      }
+      close(memfd);
+      return kFileMappingHandleInvalid;
+    }
+  }
   // TODO(Triang3l): Check if memfd can be used instead on API 30+.
   if (android_ASharedMemory_create_) {
     int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
