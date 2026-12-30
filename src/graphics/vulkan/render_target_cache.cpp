@@ -476,6 +476,7 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   // EDRAM contents reinterpretation buffer.
   // 90 MB with 9x resolution scaling - within the minimum
   // maxStorageBufferRange.
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_479(ui::vulkan::VulkanDevice::kMemoryTagEdram);
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device,
           VkDeviceSize(xenos::kEdramSizeBytes *
@@ -707,6 +708,7 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
         std::max(
             ui::vulkan::VulkanUploadBufferPool::kDefaultPageSize,
             sizeof(float) * 2 * 6 * Transfer::kMaxCutoutBorderRectangles * xenos::kEdramTileCount));
+    transfer_vertex_buffer_pool_->SetMemoryTag(ui::vulkan::VulkanDevice::kMemoryTagRenderTargetTransferPool);
 
     // Transfer vertex shader.
     transfer_passthrough_vertex_shader_ =
@@ -1908,6 +1910,7 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
   }
   VkImage image;
   VkDeviceMemory memory;
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_1911(ui::vulkan::VulkanDevice::kMemoryTagRenderTarget);
   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
           vulkan_device, image_create_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal, image,
           memory)) {

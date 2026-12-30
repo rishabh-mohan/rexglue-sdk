@@ -142,6 +142,7 @@ GraphicsUploadBufferPool::Page* VulkanUploadBufferPool::CreatePageImplementation
     memory_dedicated_allocate_info.buffer = buffer;
   }
   VkDeviceMemory memory;
+  VulkanDevice::ScopedMemoryTag scoped_memory_tag(memory_tag_);
   if (dfn.vkAllocateMemory(device, &memory_allocate_info, nullptr, &memory) != VK_SUCCESS) {
     REXLOG_ERROR("Failed to allocate {} bytes of Vulkan upload buffer memory", allocation_size_);
     dfn.vkDestroyBuffer(device, buffer, nullptr);

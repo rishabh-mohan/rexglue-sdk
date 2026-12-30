@@ -12,6 +12,14 @@
 #include <rex/audio/flags.h>
 #include <rex/audio/sdl/sdl_audio_driver.h>
 #include <rex/audio/sdl/sdl_audio_system.h>
+#include <rex/logging.h>
+
+REXCVAR_DEFINE_BOOL(audio_null_driver, false, "Audio",
+                    "agent17 test: use the Android NullAudioDriver (M18 patch 20) instead of SDL");
+
+namespace rex::audio::nop {
+AudioDriver* CreateNullAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore);
+}  // namespace rex::audio::nop
 
 namespace rex::audio::sdl {
 
@@ -32,6 +40,11 @@ void SDLAudioSystem::Initialize() {
 X_STATUS SDLAudioSystem::CreateDriver([[maybe_unused]] size_t index,
                                       rex::thread::Semaphore* semaphore, AudioDriver** out_driver) {
   assert_not_null(out_driver);
+  if (REXCVAR_GET(audio_null_driver)) {
+    REXAPU_INFO("audio_null_driver: NullAudioDriver for client {}", index);
+    *out_driver = rex::audio::nop::CreateNullAudioDriver(memory_, semaphore);
+    return X_STATUS_SUCCESS;
+  }
   auto driver = new SDLAudioDriver(memory_, semaphore);
   if (!driver->Initialize()) {
     driver->Shutdown();
@@ -46,7 +59,10 @@ X_STATUS SDLAudioSystem::CreateDriver([[maybe_unused]] size_t index,
 void SDLAudioSystem::DestroyDriver(AudioDriver* driver) {
   assert_not_null(driver);
   auto sdldriver = dynamic_cast<SDLAudioDriver*>(driver);
-  assert_not_null(sdldriver);
+  if (!sdldriver) {
+    delete driver;  // NullAudioDriver (audio_null_driver)
+    return;
+  }
   sdldriver->Shutdown();
   delete sdldriver;
 }

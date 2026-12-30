@@ -457,15 +457,13 @@ class VulkanCommandProcessor : public CommandProcessor {
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
-  static inline uint32_t AlignReadbackBufferSize(uint32_t size) {
-    if (size < 1 * 1024 * 1024) {
-      return rex::align(size, 256u * 1024u);
-    }
-    if (size < 4 * 1024 * 1024) {
-      return rex::align(size, 1u * 1024u * 1024u);
-    }
-    return rex::align(size, kReadbackBufferSizeIncrement);
-  }
+  // >= 4 MiB alignment and the eviction age come from the
+  // vulkan_readback_buffer_align_kb / vulkan_readback_eviction_frames cvars.
+  static uint32_t AlignReadbackBufferSize(uint32_t size);
+  static uint64_t GetReadbackBufferEvictionAgeFrames();
+  // Memory diagnostics (vulkan_log_memory_stats).
+  void LogMemoryStats(const char* reason);
+  uint64_t memory_stats_present_count_ = 0;
   static inline uint64_t MakeReadbackResolveKey(uint32_t address, uint32_t length) {
     return (uint64_t(address) << 32) | uint64_t(length);
   }

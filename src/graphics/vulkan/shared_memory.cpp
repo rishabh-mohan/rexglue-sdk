@@ -140,6 +140,7 @@ bool VulkanSharedMemory::Initialize() {
       buffer_memory_dedicated_allocate_info.buffer = buffer_;
     }
     VkDeviceMemory buffer_memory;
+    ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_143(ui::vulkan::VulkanDevice::kMemoryTagSharedMemory);
     if (dfn.vkAllocateMemory(device, &buffer_memory_allocate_info, nullptr, &buffer_memory) !=
         VK_SUCCESS) {
       REXGPU_ERROR(
@@ -165,6 +166,7 @@ bool VulkanSharedMemory::Initialize() {
       vulkan_device, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
       rex::align(ui::vulkan::VulkanUploadBufferPool::kDefaultPageSize, size_t(1)
                                                                            << page_size_log2()));
+  upload_buffer_pool_->SetMemoryTag(ui::vulkan::VulkanDevice::kMemoryTagSharedMemoryUploadPool);
 
   return true;
 }
@@ -244,6 +246,7 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_alloca
                                         << host_gpu_memory_sparse_granularity_log2();
   memory_allocate_info.memoryTypeIndex = buffer_memory_type_;
   VkDeviceMemory memory;
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_247(ui::vulkan::VulkanDevice::kMemoryTagSharedMemory);
   if (dfn.vkAllocateMemory(device, &memory_allocate_info, nullptr, &memory) != VK_SUCCESS) {
     REXGPU_ERROR("Shared memory: Failed to allocate sparse buffer memory");
     return false;

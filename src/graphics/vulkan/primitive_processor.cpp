@@ -73,6 +73,7 @@ bool VulkanPrimitiveProcessor::Initialize() {
       vulkan_device, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
       std::max(size_t(kMinRequiredConvertedIndexBufferSize),
                ui::GraphicsUploadBufferPool::kDefaultPageSize));
+  frame_index_buffer_pool_->SetMemoryTag(ui::vulkan::VulkanDevice::kMemoryTagIndexPool);
   return true;
 }
 
@@ -158,6 +159,7 @@ bool VulkanPrimitiveProcessor::InitializeBuiltinIndexBuffer(
   const VkDevice device = vulkan_device->device();
 
   builtin_index_buffer_size_ = VkDeviceSize(size_bytes);
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_161(ui::vulkan::VulkanDevice::kMemoryTagIndexPool);
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device, builtin_index_buffer_size_,
           VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
@@ -170,6 +172,7 @@ bool VulkanPrimitiveProcessor::InitializeBuiltinIndexBuffer(
     return false;
   }
   uint32_t upload_memory_type;
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_173(ui::vulkan::VulkanDevice::kMemoryTagIndexPool);
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device, builtin_index_buffer_size_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
           ui::vulkan::util::MemoryPurpose::kUpload, builtin_index_buffer_upload_,

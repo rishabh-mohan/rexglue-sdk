@@ -1194,6 +1194,7 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
 
   VkImage image;
   VmaAllocation allocation;
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_1197(ui::vulkan::VulkanDevice::kMemoryTagTexture);
   if (vmaCreateImage(vma_allocator_, &image_create_info, &allocation_create_info, &image,
                      &allocation, nullptr)) {
     return nullptr;
@@ -1992,6 +1993,7 @@ VkImageView VulkanTextureCache::VulkanTexture::GetOrCreate3DAs2DImageView(bool i
 
     VkImage image_2d;
     VmaAllocation allocation_2d;
+    ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_1995(ui::vulkan::VulkanDevice::kMemoryTagTexture);
     if (vmaCreateImage(vulkan_texture_cache.vma_allocator_, &image_create_info,
                        &allocation_create_info, &image_2d, &allocation_2d, nullptr) != VK_SUCCESS) {
       REXGPU_ERROR("VulkanTextureCache: Failed to create 3D-as-2D wrapper image");
@@ -2121,6 +2123,7 @@ bool VulkanTextureCache::InitializeScaledResolveBuffer() {
 
   if (scaled_resolve_buffer_ == VK_NULL_HANDLE) {
     buffer_create_info.flags = 0;
+    ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_2124(ui::vulkan::VulkanDevice::kMemoryTagTextureScaledResolve);
     if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
             vulkan_device, scaled_resolve_buffer_size_, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             ui::vulkan::util::MemoryPurpose::kDeviceLocal, scaled_resolve_buffer_,
@@ -2220,6 +2223,7 @@ bool VulkanTextureCache::EnsureScaledResolveBufferAllocated(uint64_t start_scale
                                           << scaled_resolve_sparse_granularity_log2_;
     memory_allocate_info.memoryTypeIndex = scaled_resolve_buffer_memory_type_;
     VkDeviceMemory allocation_memory;
+    ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_2223(ui::vulkan::VulkanDevice::kMemoryTagTextureScaledResolve);
     if (dfn.vkAllocateMemory(device, &memory_allocate_info, nullptr, &allocation_memory) !=
         VK_SUCCESS) {
       REXGPU_ERROR(
@@ -3020,6 +3024,7 @@ bool VulkanTextureCache::Initialize() {
       null_image_memory_allocate_info.allocationSize =
           null_image_memory_offset_3d_ + null_image_memory_requirements_3d_.size;
       null_image_memory_allocate_info.memoryTypeIndex = null_image_memory_type_common;
+      ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_3023(ui::vulkan::VulkanDevice::kMemoryTagTextureOther);
       if (dfn.vkAllocateMemory(device, &null_image_memory_allocate_info, nullptr,
                                &null_images_memory_[0]) != VK_SUCCESS) {
         REXGPU_ERROR(
@@ -3074,6 +3079,7 @@ bool VulkanTextureCache::Initialize() {
         null_image_memory_dedicated_allocate_info.image = null_image_2d_array_cube_;
         null_image_memory_dedicated_allocate_info.buffer = VK_NULL_HANDLE;
       }
+      ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_3077(ui::vulkan::VulkanDevice::kMemoryTagTextureOther);
       if (dfn.vkAllocateMemory(device, &null_image_memory_allocate_info, nullptr,
                                &null_images_memory_[0]) != VK_SUCCESS) {
         REXGPU_ERROR(
@@ -3092,6 +3098,7 @@ bool VulkanTextureCache::Initialize() {
       null_image_memory_allocate_info.allocationSize = null_image_memory_requirements_3d_.size;
       null_image_memory_allocate_info.memoryTypeIndex = null_image_memory_type_3d;
       null_image_memory_dedicated_allocate_info.image = null_image_3d_;
+      ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_3095(ui::vulkan::VulkanDevice::kMemoryTagTextureOther);
       if (dfn.vkAllocateMemory(device, &null_image_memory_allocate_info, nullptr,
                                &null_images_memory_[1]) != VK_SUCCESS) {
         REXGPU_ERROR(

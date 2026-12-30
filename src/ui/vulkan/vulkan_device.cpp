@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -40,10 +41,117 @@ REXCVAR_DEFINE_BOOL(vulkan_require_fill_mode_non_solid, !REX_PLATFORM_MAC, "UI/V
                     "Require fillModeNonSolid support for Vulkan GPU emulation (disable to "
                     "allow fallback to solid fill for line/point polygon modes)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(vulkan_log_memory_stats, false, "UI/Vulkan",
+                    "Track Vulkan device memory allocations per category and heap, and "
+                    "periodically log GPU memory statistics (memory diagnostics)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex {
 namespace ui {
 namespace vulkan {
+
+namespace {
+
+// Device memory tracker (vulkan_log_memory_stats). Global because the wrapped
+// vkAllocateMemory / vkFreeMemory have no user pointer; normally there's only
+// one VkDevice in the process.
+struct DeviceMemoryTracker {
+  struct Entry {
+    uint64_t size;
+    uint32_t heap;
+    uint32_t tag;
+  };
+  std::mutex mutex;
+  std::unordered_map<VkDeviceMemory, Entry> allocations;
+  VulkanDevice::MemoryTrackerStats stats;
+  uint32_t memory_type_heaps[VK_MAX_MEMORY_TYPES] = {};
+  PFN_vkAllocateMemory real_allocate = nullptr;
+  PFN_vkFreeMemory real_free = nullptr;
+};
+
+DeviceMemoryTracker& GetDeviceMemoryTracker() {
+  static DeviceMemoryTracker tracker;
+  return tracker;
+}
+
+thread_local uint32_t thread_memory_tag = VulkanDevice::kMemoryTagUntagged;
+
+VKAPI_ATTR VkResult VKAPI_CALL TrackedAllocateMemory(VkDevice device,
+                                                     const VkMemoryAllocateInfo* allocate_info,
+                                                     const VkAllocationCallbacks* allocator,
+                                                     VkDeviceMemory* memory) {
+  DeviceMemoryTracker& tracker = GetDeviceMemoryTracker();
+  VkResult result = tracker.real_allocate(device, allocate_info, allocator, memory);
+  if (result != VK_SUCCESS || !allocate_info || !memory || *memory == VK_NULL_HANDLE) {
+    return result;
+  }
+  DeviceMemoryTracker::Entry entry;
+  entry.size = allocate_info->allocationSize;
+  entry.heap = allocate_info->memoryTypeIndex < VK_MAX_MEMORY_TYPES
+                   ? tracker.memory_type_heaps[allocate_info->memoryTypeIndex]
+                   : 0;
+  entry.tag = thread_memory_tag < VulkanDevice::kMemoryTagCount ? thread_memory_tag
+                                                                : VulkanDevice::kMemoryTagUntagged;
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  tracker.allocations[*memory] = entry;
+  VulkanDevice::MemoryTrackerStats& stats = tracker.stats;
+  stats.total_bytes += entry.size;
+  stats.peak_total_bytes = std::max(stats.peak_total_bytes, stats.total_bytes);
+  ++stats.total_count;
+  stats.heap_bytes[entry.heap] += entry.size;
+  ++stats.heap_allocation_count[entry.heap];
+  stats.tag_bytes[entry.tag] += entry.size;
+  stats.tag_peak_bytes[entry.tag] = std::max(stats.tag_peak_bytes[entry.tag], stats.tag_bytes[entry.tag]);
+  ++stats.tag_allocation_count[entry.tag];
+  return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL TrackedFreeMemory(VkDevice device, VkDeviceMemory memory,
+                                             const VkAllocationCallbacks* allocator) {
+  DeviceMemoryTracker& tracker = GetDeviceMemoryTracker();
+  if (memory != VK_NULL_HANDLE) {
+    std::lock_guard<std::mutex> lock(tracker.mutex);
+    auto it = tracker.allocations.find(memory);
+    if (it != tracker.allocations.end()) {
+      const DeviceMemoryTracker::Entry& entry = it->second;
+      VulkanDevice::MemoryTrackerStats& stats = tracker.stats;
+      stats.total_bytes -= entry.size;
+      --stats.total_count;
+      stats.heap_bytes[entry.heap] -= entry.size;
+      --stats.heap_allocation_count[entry.heap];
+      stats.tag_bytes[entry.tag] -= entry.size;
+      --stats.tag_allocation_count[entry.tag];
+      tracker.allocations.erase(it);
+    }
+  }
+  tracker.real_free(device, memory, allocator);
+}
+
+}  // namespace
+
+const char* VulkanDevice::GetMemoryTagName(uint32_t tag) {
+  static const char* const kNames[kMemoryTagCount] = {
+      "untagged",          "shared_memory", "shared_memory_upload_pool",
+      "edram",             "render_target", "rt_transfer_pool",
+      "texture",           "texture_scaled_resolve", "texture_other",
+      "index_pool",        "uniform_pool",  "readback",
+      "scratch",           "swap",          "presenter",
+      "upload_pool_other",
+  };
+  return tag < kMemoryTagCount ? kNames[tag] : "invalid";
+}
+
+uint32_t VulkanDevice::SetThreadMemoryTag(uint32_t tag) {
+  uint32_t previous = thread_memory_tag;
+  thread_memory_tag = tag;
+  return previous;
+}
+
+void VulkanDevice::GetMemoryTrackerStats(MemoryTrackerStats& stats_out) {
+  DeviceMemoryTracker& tracker = GetDeviceMemoryTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
+  stats_out = tracker.stats;
+}
 
 template <typename Structure, VkStructureType StructureType>
 struct VulkanFeatures {
@@ -810,6 +918,28 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     REXLOG_ERROR("Failed to get all Vulkan device function pointers for '{}'",
                  properties.deviceName);
     return nullptr;
+  }
+
+  if (REXCVAR_GET(vulkan_log_memory_stats)) {
+    DeviceMemoryTracker& tracker = GetDeviceMemoryTracker();
+    std::lock_guard<std::mutex> lock(tracker.mutex);
+    if (!tracker.real_allocate) {
+      VkPhysicalDeviceMemoryProperties tracker_memory_properties;
+      ifn.vkGetPhysicalDeviceMemoryProperties(physical_device, &tracker_memory_properties);
+      for (uint32_t i = 0; i < tracker_memory_properties.memoryTypeCount; ++i) {
+        tracker.memory_type_heaps[i] = tracker_memory_properties.memoryTypes[i].heapIndex;
+      }
+      tracker.stats.heap_count = tracker_memory_properties.memoryHeapCount;
+      tracker.stats.enabled = true;
+      tracker.real_allocate = dfn.vkAllocateMemory;
+      tracker.real_free = dfn.vkFreeMemory;
+    }
+    if (dfn.vkAllocateMemory == tracker.real_allocate && dfn.vkFreeMemory == tracker.real_free) {
+      dfn.vkAllocateMemory = TrackedAllocateMemory;
+      dfn.vkFreeMemory = TrackedFreeMemory;
+      REXLOG_INFO("Vulkan memory stats: tracking device memory allocations for '{}'",
+                  properties.deviceName);
+    }
   }
 
   // Get the queues.

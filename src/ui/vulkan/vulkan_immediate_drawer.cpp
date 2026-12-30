@@ -140,6 +140,7 @@ bool VulkanImmediateDrawer::Initialize() {
 
   vertex_buffer_pool_ = std::make_unique<VulkanUploadBufferPool>(
       vulkan_device_, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+  vertex_buffer_pool_->SetMemoryTag(VulkanDevice::kMemoryTagPresenter);
 
   VkPushConstantRange push_constant_ranges[1];
   push_constant_ranges[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
@@ -844,6 +845,7 @@ bool VulkanImmediateDrawer::CreateTextureResource(uint32_t width, uint32_t heigh
   image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   VkImage image;
   VkDeviceMemory image_memory;
+  VulkanDevice::ScopedMemoryTag memory_tag_scope_847(VulkanDevice::kMemoryTagPresenter);
   if (!util::CreateDedicatedAllocationImage(vulkan_device_, image_create_info,
                                             util::MemoryPurpose::kDeviceLocal, image,
                                             image_memory)) {
@@ -924,6 +926,7 @@ bool VulkanImmediateDrawer::CreateTextureResource(uint32_t width, uint32_t heigh
   if (data) {
     size_t data_size = sizeof(uint32_t) * width * height;
     uint32_t upload_buffer_memory_type;
+    VulkanDevice::ScopedMemoryTag memory_tag_scope_927(VulkanDevice::kMemoryTagPresenter);
     if (!util::CreateDedicatedAllocationBuffer(vulkan_device_, VkDeviceSize(data_size),
                                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                                util::MemoryPurpose::kUpload, upload_buffer,

@@ -27,6 +27,9 @@ class VulkanUploadBufferPool : public GraphicsUploadBufferPool {
   uint8_t* RequestPartial(uint64_t submission_index, size_t size, size_t alignment,
                           VkBuffer& buffer_out, VkDeviceSize& offset_out, VkDeviceSize& size_out);
 
+  // VulkanDevice::MemoryTag for device memory accounting of the pages.
+  void SetMemoryTag(uint32_t memory_tag) { memory_tag_ = memory_tag; }
+
  protected:
   Page* CreatePageImplementation() override;
 
@@ -53,6 +56,8 @@ class VulkanUploadBufferPool : public GraphicsUploadBufferPool {
   uint32_t memory_type_ = UINT32_MAX;
 
   VkBufferUsageFlags usage_;
+
+  uint32_t memory_tag_ = VulkanDevice::kMemoryTagUploadPoolOther;
 };
 
 }  // namespace vulkan

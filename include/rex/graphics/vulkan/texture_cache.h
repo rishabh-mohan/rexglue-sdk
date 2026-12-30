@@ -28,6 +28,9 @@ class VulkanCommandProcessor;
 
 class VulkanTextureCache final : public TextureCache {
  public:
+  // Memory diagnostics (vulkan_log_memory_stats).
+  VmaAllocator vma_allocator() const { return vma_allocator_; }
+
   // Sampler parameters that can be directly converted to a host sampler or used
   // for checking whether samplers bindings are up to date.
   union SamplerParameters {

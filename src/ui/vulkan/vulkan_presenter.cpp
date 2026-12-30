@@ -478,6 +478,7 @@ bool VulkanPresenter::CaptureGuestOutput(RawImage& image_out) {
   VkDeviceSize buffer_size = VkDeviceSize(sizeof(uint32_t) * pixel_count);
   VkBuffer buffer;
   VkDeviceMemory buffer_memory;
+  VulkanDevice::ScopedMemoryTag memory_tag_scope_481(VulkanDevice::kMemoryTagPresenter);
   if (!util::CreateDedicatedAllocationBuffer(
           vulkan_device_, buffer_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
           util::MemoryPurpose::kReadback, buffer, buffer_memory)) {
@@ -1499,6 +1500,7 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
   image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  VulkanDevice::ScopedMemoryTag memory_tag_scope_1502(VulkanDevice::kMemoryTagPresenter);
   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
           vulkan_device_, image_create_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal, image_,
           memory_)) {

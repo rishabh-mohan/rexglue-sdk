@@ -69,6 +69,23 @@ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
                     "device (falls back to render passes otherwise)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_UINT32(vulkan_readback_buffer_align_kb, 1024, "GPU/Vulkan",
+                      "Size alignment in KiB for Vulkan resolve/memexport readback buffers of 4 MiB "
+                      "and larger (power of two, 64-65536). 0 = original 16 MiB alignment")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_UINT32(vulkan_readback_eviction_frames, 60, "GPU/Vulkan",
+                      "Free Vulkan readback buffers not used for this many frames (minimum 8)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_UINT32(vulkan_log_memory_stats_interval, 600, "GPU/Vulkan",
+                      "With vulkan_log_memory_stats, log GPU memory statistics every this many "
+                      "presents (and at shutdown)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+// Defined in rexui (vulkan_device.cpp).
+REXCVAR_DECLARE(bool, vulkan_log_memory_stats);
+
 namespace rex::graphics::vulkan {
 
 namespace {
@@ -806,6 +823,7 @@ bool VulkanCommandProcessor::SetupContext() {
       vulkan_device, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
       rex::align(std::max(ui::GraphicsUploadBufferPool::kDefaultPageSize, size_t(16384)),
                  size_t(device_properties.minUniformBufferOffsetAlignment)));
+  uniform_buffer_pool_->SetMemoryTag(ui::vulkan::VulkanDevice::kMemoryTagUniformPool);
 
   // Descriptor set layouts that don't depend on the setup of other subsystems.
   VkShaderStageFlags guest_shader_stages =
@@ -1157,6 +1175,7 @@ bool VulkanCommandProcessor::SetupContext() {
         gamma_ramp_host_visible_buffer_memory_dedicated_allocate_info.image = VK_NULL_HANDLE;
         gamma_ramp_host_visible_buffer_memory_dedicated_allocate_info.buffer = gamma_ramp_buffer_;
       }
+      ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_1160(ui::vulkan::VulkanDevice::kMemoryTagSwap);
       if (dfn.vkAllocateMemory(device, &gamma_ramp_host_visible_buffer_memory_allocate_info,
                                nullptr, &gamma_ramp_buffer_memory_) == VK_SUCCESS) {
         if (dfn.vkBindBufferMemory(device, gamma_ramp_buffer_, gamma_ramp_buffer_memory_, 0) ==
@@ -1183,6 +1202,7 @@ bool VulkanCommandProcessor::SetupContext() {
   }
   if (gamma_ramp_buffer_ == VK_NULL_HANDLE) {
     // Create separate buffers for the shader and uploading.
+    ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_1186(ui::vulkan::VulkanDevice::kMemoryTagSwap);
     if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
             vulkan_device, kGammaRampSize,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
@@ -1191,6 +1211,7 @@ bool VulkanCommandProcessor::SetupContext() {
       REXGPU_ERROR("Failed to create the gamma ramp buffer");
       return false;
     }
+    ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_1194(ui::vulkan::VulkanDevice::kMemoryTagSwap);
     if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
             vulkan_device, kGammaRampSize * kMaxFramesInFlight, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             ui::vulkan::util::MemoryPurpose::kUpload, gamma_ramp_upload_buffer_,
@@ -1898,6 +1919,9 @@ bool VulkanCommandProcessor::SetupContext() {
 
 void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  if (REXCVAR_GET(vulkan_log_memory_stats)) {
+    LogMemoryStats("shutdown");
+  }
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
 
@@ -2281,6 +2305,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   if (!presenter) {
     REXGPU_ERROR("XELOG_GPU PRESENT: NO PRESENTER");
     return;
+  }
+
+  if (REXCVAR_GET(vulkan_log_memory_stats)) {
+    uint32_t interval = std::max(REXCVAR_GET(vulkan_log_memory_stats_interval), uint32_t(1));
+    if (++memory_stats_present_count_ % interval == 0) {
+      LogMemoryStats("periodic");
+    }
   }
 
   // In case the swap command is the only one in the frame.
@@ -3471,6 +3502,7 @@ VulkanCommandProcessor::ScratchBufferAcquisition VulkanCommandProcessor::Acquire
   VkBuffer new_scratch_buffer;
   // VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT for
   // texture loading.
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_3474(ui::vulkan::VulkanDevice::kMemoryTagScratch);
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device, size,
           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -4197,6 +4229,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
   VkDeviceMemory readback_memory = VK_NULL_HANDLE;
   uint32_t readback_memory_type = UINT32_MAX;
   VkDeviceSize readback_memory_size = 0;
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_4200(ui::vulkan::VulkanDevice::kMemoryTagReadback);
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device, total_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
           ui::vulkan::util::MemoryPurpose::kReadback, readback_buffer, readback_memory,
@@ -4283,6 +4316,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
 
     VkBuffer new_buffer = VK_NULL_HANDLE;
     VkDeviceMemory new_memory = VK_NULL_HANDLE;
+    ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_4286(ui::vulkan::VulkanDevice::kMemoryTagReadback);
     if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
             vulkan_device, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             ui::vulkan::util::MemoryPurpose::kReadback, new_buffer, new_memory)) {
@@ -4432,6 +4466,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
 
     VkBuffer new_buffer = VK_NULL_HANDLE;
     VkDeviceMemory new_memory = VK_NULL_HANDLE;
+    ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_4435(ui::vulkan::VulkanDevice::kMemoryTagReadback);
     if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
             vulkan_device, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             ui::vulkan::util::MemoryPurpose::kReadback, new_buffer, new_memory)) {
@@ -4523,6 +4558,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     if (downscale_buffer_size > resolve_downscale_buffer_size_) {
       VkBuffer new_buffer = VK_NULL_HANDLE;
       VkDeviceMemory new_memory = VK_NULL_HANDLE;
+      ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_4526(ui::vulkan::VulkanDevice::kMemoryTagScratch);
       if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
               vulkan_device, downscale_buffer_size,
               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -4689,15 +4725,153 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   return true;
 }
 
+void VulkanCommandProcessor::LogMemoryStats(const char* reason) {
+  constexpr double kMiB = 1.0 / (1024.0 * 1024.0);
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanInstance* const vulkan_instance = vulkan_device->vulkan_instance();
+  const ui::vulkan::VulkanInstance::Functions& ifn = vulkan_instance->functions();
+  const VkPhysicalDevice physical_device = vulkan_device->physical_device();
+
+  VkPhysicalDeviceMemoryProperties memory_properties = {};
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT memory_budget = {};
+  memory_budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+  bool budget_available = false;
+  if (vulkan_device->extensions().ext_EXT_memory_budget &&
+      vulkan_instance->extensions().ext_1_1_KHR_get_physical_device_properties2 &&
+      ifn.vkGetPhysicalDeviceMemoryProperties2) {
+    VkPhysicalDeviceMemoryProperties2 memory_properties2 = {};
+    memory_properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    memory_properties2.pNext = &memory_budget;
+    ifn.vkGetPhysicalDeviceMemoryProperties2(physical_device, &memory_properties2);
+    memory_properties = memory_properties2.memoryProperties;
+    budget_available = true;
+  } else {
+    ifn.vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
+  }
+
+  REXGPU_INFO("[memstats] ---- {} (frame {}, presents {}) ----", reason, frame_current_,
+              memory_stats_present_count_);
+
+  // Every vkAllocateMemory through the device function table (incl. VMA blocks).
+  ui::vulkan::VulkanDevice::MemoryTrackerStats tracker;
+  ui::vulkan::VulkanDevice::GetMemoryTrackerStats(tracker);
+  if (tracker.enabled) {
+    REXGPU_INFO("[memstats] tracked vkAllocateMemory: {:.1f} MiB in {} allocations (peak {:.1f} MiB)",
+                tracker.total_bytes * kMiB, tracker.total_count, tracker.peak_total_bytes * kMiB);
+    for (uint32_t i = 0; i < tracker.heap_count && i < memory_properties.memoryHeapCount; ++i) {
+      bool device_local =
+          (memory_properties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+      REXGPU_INFO("[memstats]   heap {} ({}, size {:.0f} MiB): {:.1f} MiB in {} allocations", i,
+                  device_local ? "device-local" : "host", memory_properties.memoryHeaps[i].size * kMiB,
+                  tracker.heap_bytes[i] * kMiB, tracker.heap_allocation_count[i]);
+    }
+    for (uint32_t i = 0; i < ui::vulkan::VulkanDevice::kMemoryTagCount; ++i) {
+      if (!tracker.tag_peak_bytes[i]) {
+        continue;
+      }
+      REXGPU_INFO("[memstats]   tag {:<24} {:8.1f} MiB in {:5} allocations (peak {:.1f} MiB)",
+                  ui::vulkan::VulkanDevice::GetMemoryTagName(i), tracker.tag_bytes[i] * kMiB,
+                  tracker.tag_allocation_count[i], tracker.tag_peak_bytes[i] * kMiB);
+    }
+  } else {
+    REXGPU_INFO("[memstats] allocation tracker inactive (set vulkan_log_memory_stats at startup)");
+  }
+
+  // Subsystem views.
+  REXGPU_INFO("[memstats] shared memory buffer: {} MiB address space (device sparseBinding={}; "
+              "see tag SharedMemory for the committed bytes)",
+              SharedMemory::kBufferSize >> 20, vulkan_device->properties().sparseBinding);
+  if (texture_cache_) {
+    REXGPU_INFO("[memstats] texture cache: {} textures, {:.1f} MiB counted by the cache limit",
+                texture_cache_->GetTextureCount(),
+                texture_cache_->GetTexturesTotalHostMemoryUsage() * kMiB);
+    VmaAllocator vma_allocator = texture_cache_->vma_allocator();
+    if (vma_allocator != VK_NULL_HANDLE) {
+      VmaTotalStatistics vma_stats;
+      vmaCalculateStatistics(vma_allocator, &vma_stats);
+      REXGPU_INFO(
+          "[memstats] VMA total: {} blocks {:.1f} MiB, {} allocations {:.1f} MiB (slack {:.1f} MiB)",
+          vma_stats.total.statistics.blockCount, vma_stats.total.statistics.blockBytes * kMiB,
+          vma_stats.total.statistics.allocationCount,
+          vma_stats.total.statistics.allocationBytes * kMiB,
+          (vma_stats.total.statistics.blockBytes - vma_stats.total.statistics.allocationBytes) *
+              kMiB);
+      for (uint32_t i = 0; i < memory_properties.memoryHeapCount; ++i) {
+        const VmaStatistics& heap_stats = vma_stats.memoryHeap[i].statistics;
+        if (!heap_stats.blockCount) {
+          continue;
+        }
+        REXGPU_INFO("[memstats]   VMA heap {}: {} blocks {:.1f} MiB, {} allocations {:.1f} MiB", i,
+                    heap_stats.blockCount, heap_stats.blockBytes * kMiB,
+                    heap_stats.allocationCount, heap_stats.allocationBytes * kMiB);
+      }
+    }
+  }
+  uint64_t readback_bytes = 0, memexport_readback_bytes = 0;
+  for (const auto& readback_pair : readback_buffers_) {
+    readback_bytes += uint64_t(readback_pair.second.sizes[0]) + readback_pair.second.sizes[1];
+  }
+  for (const auto& readback_pair : memexport_readback_buffers_) {
+    memexport_readback_bytes +=
+        uint64_t(readback_pair.second.sizes[0]) + readback_pair.second.sizes[1];
+  }
+  REXGPU_INFO(
+      "[memstats] readback: resolve {} keys {:.1f} MiB, memexport {} keys {:.1f} MiB; scratch "
+      "{:.1f} MiB; resolve downscale {:.1f} MiB",
+      readback_buffers_.size(), readback_bytes * kMiB, memexport_readback_buffers_.size(),
+      memexport_readback_bytes * kMiB, double(scratch_buffer_size_) * kMiB,
+      double(resolve_downscale_buffer_size_) * kMiB);
+
+  if (budget_available) {
+    for (uint32_t i = 0; i < memory_properties.memoryHeapCount; ++i) {
+      bool device_local =
+          (memory_properties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+      REXGPU_INFO("[memstats] memory_budget heap {} ({}): usage {:.1f} MiB / budget {:.1f} MiB", i,
+                  device_local ? "device-local" : "host", memory_budget.heapUsage[i] * kMiB,
+                  memory_budget.heapBudget[i] * kMiB);
+    }
+  } else {
+    REXGPU_INFO("[memstats] memory_budget: unavailable");
+  }
+}
+
+uint32_t VulkanCommandProcessor::AlignReadbackBufferSize(uint32_t size) {
+  if (size < 1 * 1024 * 1024) {
+    return rex::align(size, 256u * 1024u);
+  }
+  if (size < 4 * 1024 * 1024) {
+    return rex::align(size, 1u * 1024u * 1024u);
+  }
+  // Originally always 16 MiB (kReadbackBufferSizeIncrement). Buffers are keyed
+  // by the exact length, so a coarse alignment only wastes host-visible memory.
+  uint32_t align_kb = REXCVAR_GET(vulkan_readback_buffer_align_kb);
+  if (!align_kb) {
+    return rex::align(size, kReadbackBufferSizeIncrement);
+  }
+  // Round down to a power of two in [64 KiB, 64 MiB].
+  align_kb = std::min(std::max(align_kb, uint32_t(64)), uint32_t(64 * 1024));
+  uint32_t align = 64u * 1024u;
+  while (align * 2 <= align_kb * 1024u) {
+    align <<= 1;
+  }
+  return rex::align(size, align);
+}
+
+uint64_t VulkanCommandProcessor::GetReadbackBufferEvictionAgeFrames() {
+  // Never below the frames in flight (+ margin) so in-use buffers aren't freed.
+  return std::max(uint64_t(REXCVAR_GET(vulkan_readback_eviction_frames)),
+                  uint64_t(kMaxFramesInFlight) + 5);
+}
+
 void VulkanCommandProcessor::EvictOldReadbackBuffers(
     std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map) {
   if (buffer_map.empty()) {
     return;
   }
 
-  const uint64_t eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
-                                            ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
-                                            : 0;
+  const uint64_t eviction_age_frames = GetReadbackBufferEvictionAgeFrames();
+  const uint64_t eviction_frame_floor =
+      (frame_current_ > eviction_age_frames) ? (frame_current_ - eviction_age_frames) : 0;
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -4755,6 +4929,7 @@ bool VulkanCommandProcessor::InitializeOcclusionQueryResources() {
     return false;
   }
 
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_4786(ui::vulkan::VulkanDevice::kMemoryTagReadback);
   if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device, sizeof(uint64_t) * kMaxOcclusionQueries, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
           ui::vulkan::util::MemoryPurpose::kReadback, occlusion_query_readback_buffer_,
@@ -5599,6 +5774,7 @@ bool VulkanCommandProcessor::EnsureSwapFxaaSourceImage(uint32_t width, uint32_t 
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
   image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  ui::vulkan::VulkanDevice::ScopedMemoryTag memory_tag_scope_5630(ui::vulkan::VulkanDevice::kMemoryTagSwap);
   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
           vulkan_device, image_create_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal,
           swap_fxaa_source_image_, swap_fxaa_source_image_memory_)) {

@@ -288,6 +288,56 @@ class VulkanDevice {
 
   const MemoryTypes& memory_types() const { return memory_types_; }
 
+  // Device memory accounting (cvar vulkan_log_memory_stats, read at device
+  // creation). When enabled, vkAllocateMemory / vkFreeMemory in functions() are
+  // wrapped and every allocation is attributed to the calling thread's current
+  // memory tag and to its memory heap.
+  enum MemoryTag : uint32_t {
+    kMemoryTagUntagged,
+    kMemoryTagSharedMemory,
+    kMemoryTagSharedMemoryUploadPool,
+    kMemoryTagEdram,
+    kMemoryTagRenderTarget,
+    kMemoryTagRenderTargetTransferPool,
+    kMemoryTagTexture,
+    kMemoryTagTextureScaledResolve,
+    kMemoryTagTextureOther,
+    kMemoryTagIndexPool,
+    kMemoryTagUniformPool,
+    kMemoryTagReadback,
+    kMemoryTagScratch,
+    kMemoryTagSwap,
+    kMemoryTagPresenter,
+    kMemoryTagUploadPoolOther,
+    kMemoryTagCount,
+  };
+  static const char* GetMemoryTagName(uint32_t tag);
+  // Returns the previous tag of the calling thread.
+  static uint32_t SetThreadMemoryTag(uint32_t tag);
+  class ScopedMemoryTag {
+   public:
+    explicit ScopedMemoryTag(uint32_t tag) : previous_(SetThreadMemoryTag(tag)) {}
+    ~ScopedMemoryTag() { SetThreadMemoryTag(previous_); }
+    ScopedMemoryTag(const ScopedMemoryTag&) = delete;
+    ScopedMemoryTag& operator=(const ScopedMemoryTag&) = delete;
+
+   private:
+    uint32_t previous_;
+  };
+  struct MemoryTrackerStats {
+    bool enabled = false;
+    uint64_t total_bytes = 0;
+    uint64_t peak_total_bytes = 0;
+    uint32_t total_count = 0;
+    uint32_t heap_count = 0;
+    uint64_t heap_bytes[VK_MAX_MEMORY_HEAPS] = {};
+    uint32_t heap_allocation_count[VK_MAX_MEMORY_HEAPS] = {};
+    uint64_t tag_bytes[kMemoryTagCount] = {};
+    uint64_t tag_peak_bytes[kMemoryTagCount] = {};
+    uint32_t tag_allocation_count[kMemoryTagCount] = {};
+  };
+  static void GetMemoryTrackerStats(MemoryTrackerStats& stats_out);
+
  private:
   explicit VulkanDevice(const VulkanInstance* vulkan_instance, VkPhysicalDevice physical_device);
 

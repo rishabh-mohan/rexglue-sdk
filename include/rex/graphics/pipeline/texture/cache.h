@@ -66,6 +66,10 @@ class TextureCache {
   TextureCache& operator=(const TextureCache& texture_cache) = delete;
   virtual ~TextureCache();
 
+  // Memory diagnostics (vulkan_log_memory_stats).
+  size_t GetTextureCount() const { return textures_.size(); }
+  uint64_t GetTexturesTotalHostMemoryUsage() const { return textures_total_host_memory_usage_; }
+
   // Returns whether the actual scale is not smaller than the requested one.
   static bool GetConfigDrawResolutionScale(uint32_t& x_out, uint32_t& y_out);
   uint32_t draw_resolution_scale_x() const { return draw_resolution_scale_x_; }
